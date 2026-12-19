@@ -289,7 +289,7 @@ Truncated file, unbalanced braces, empty file, non-Java content, file exceeding 
 - `testdata/flow/` gains realistic Spring-style fixtures; end-to-end `ScannerService` tests assert findings and trace shape.
 - Formatter tests assert existing JSON stays byte-identical when `Trace` is empty.
 - SARIF test asserts valid `codeFlows` structure.
-- Dedupe test: overlapping flow + regex finding on one line yields only the flow finding.
+- Dedupe test: overlapping flow + regex finding on one line yields only the flow finding when the flow finding rates the line at least as high, and both findings otherwise.
 
 ## Implementation order
 
