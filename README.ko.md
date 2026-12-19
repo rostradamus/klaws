@@ -53,7 +53,7 @@ go install github.com/rostradamus/klaws/cmd/klaws@latest
 
 ### 소스에서 빌드
 
-**요구사항:** Go 1.23+
+**요구사항:** Go 1.25+
 
 ```bash
 git clone https://github.com/rostradamus/klaws.git
