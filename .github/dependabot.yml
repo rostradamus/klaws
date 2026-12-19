@@ -1,0 +1,20 @@
+# Dependabot opens pull requests for outdated or vulnerable dependencies.
+# Docker is not listed: the image is built FROM an unversioned distroless tag,
+# so there is no pinned version for Dependabot to bump.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      go-minor-and-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
