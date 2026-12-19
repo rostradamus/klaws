@@ -9,10 +9,19 @@
 - [x] JSON and text report output
 
 ## v0.2 — More Detectors
-- [ ] PIPA-RET-001: Data retention without TTL/expiry
-- [ ] PIPA-XBR-001: Cross-border data transfer indicators
+- [x] PIPA-RET-001: Data retention without TTL/expiry
+- [x] PIPA-XBR-001: Third-party / cross-border data transfer indicators
 - [ ] Configurable personal data field patterns
 - [x] PIPA-FLOW-001: Intra-file personal data-flow tracing (source → sink with trace path)
+
+## Data-flow Tracing Follow-ups
+Scanning eleven real codebases with PIPA-FLOW-001 showed where name-based, intra-file tracing falls short. In rough priority order:
+- [ ] Labelled evaluation set from real-codebase scans, so each rule change is measured for findings lost and noise removed
+- [ ] Source-name precision: identifiers that only mention a personal-data word (`emailCampaign`, `accountNumberFormat`, `bankAccountRepository`) and network addresses (`remoteAddress`, `hostAddress`)
+- [ ] Do not carry taint through lookup calls to unrelated results (`existsByEmail(email)`, `findByEmail(email).getUserNumber()`)
+- [ ] Object-level taint: an entity or DTO with personal-data fields passed whole to a sink
+- [ ] More sink styles (e.g. MyBatis mappers) and bindings that survive the block they were made in
+- [ ] Cross-file / inter-procedural tracing
 
 ## v0.3 — Multi-language Support
 - [ ] Python detector patterns
@@ -26,9 +35,9 @@
 - [ ] Auto-sync laws.yaml from law.go.kr API
 
 ## v0.5 — CI/CD Integration
-- [ ] GitHub Action for PR scanning
-- [ ] Severity thresholds and exit codes
-- [ ] SARIF output format
+- [x] GitHub Action for PR scanning
+- [x] Severity thresholds and exit codes (`--fail-on`)
+- [x] SARIF output format (with `codeFlows` for data-flow traces)
 
 ## Future
 - [ ] Configuration file for custom patterns
