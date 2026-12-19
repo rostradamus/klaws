@@ -686,3 +686,24 @@ func TestAnalyzeLongSanitizerChainStaysFast(t *testing.T) {
 
 	assert.Empty(t, analyzeWithin(t, src, 5*time.Second))
 }
+
+// A parenthesised or cast target is still the container being written:
+// `((String[]) o)[0] = …` writes into o. Only an indexed CALL result has no
+// symbol to bind.
+func TestAnalyzeParenthesisedElementTargetBindsContainer(t *testing.T) {
+	for _, target := range []string{"(a)[0]", "((String[]) a)[0]", "((a))[i][j]"} {
+		src := wrap("    " + target + ` = user.getSsn();
+    log.info(a);`)
+
+		assert.Len(t, flow.Analyze(src, flow.Options{}), 1, "target %q", target)
+	}
+}
+
+func TestAnalyzeParenthesisedIndexedCallResultBindsNothing(t *testing.T) {
+	for _, target := range []string{"(m.get(k))[0]", "f(k)[0]", "((m.get(k)))[0]"} {
+		src := wrap("    " + target + ` = user.getSsn();
+    log.info(k);`)
+
+		assert.Empty(t, flow.Analyze(src, flow.Options{}), "target %q", target)
+	}
+}

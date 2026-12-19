@@ -700,7 +700,8 @@ func topLevelAssign(seg []Token) int {
 // (declaration), `s` (reassignment) and `this.s`. For an indexed target such
 // as `arr[i]` or `grid[r][c]` it returns the container (`arr`, `grid`) with
 // element set — the identifiers inside the brackets select which element is
-// written and are not themselves assigned. An indexed call result
+// written and are not themselves assigned. Grouping or cast parentheses
+// around the container are looked through; an indexed call result
 // (`m.get(k)[0]`) yields no symbol.
 func lhsTarget(lhs []Token) (name string, element bool) {
 	i := len(lhs) - 1
@@ -716,10 +717,27 @@ func lhsTarget(lhs []Token) (name string, element bool) {
 		}
 		i = open - 1
 	}
-	// `m.get(k)[0] = …` indexes a call result. There is no symbol to bind,
-	// and scanning further back would land on the call's argument.
-	if element && i >= 0 && lhs[i].Kind == TokenPunct && lhs[i].Text == ")" {
-		return "", false
+	// The index may follow a ')'. If that closes a call — `m.get(k)[0] = …` —
+	// the target is a call result: there is no symbol to bind, and scanning
+	// further back would land on the call's argument. Otherwise the
+	// parentheses only group or cast — `((String[]) o)[0] = …` — and the
+	// container is the last identifier inside them, so step inside and look
+	// again.
+	if element {
+		var opens []int
+		for i >= 0 && lhs[i].Kind == TokenPunct && lhs[i].Text == ")" {
+			if opens == nil {
+				opens = matchingOpens(lhs)
+			}
+			open := opens[i]
+			if open < 0 {
+				break // unbalanced: fall through to the plain scan
+			}
+			if open > 0 && lhs[open-1].Kind == TokenIdent {
+				return "", false
+			}
+			i--
+		}
 	}
 	for ; i >= 0; i-- {
 		if lhs[i].Kind == TokenIdent {
