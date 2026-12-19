@@ -53,7 +53,7 @@ go install github.com/rostradamus/klaws/cmd/klaws@latest
 
 ### From source
 
-**Requirements:** Go 1.23+
+**Requirements:** Go 1.25+
 
 ```bash
 git clone https://github.com/rostradamus/klaws.git
