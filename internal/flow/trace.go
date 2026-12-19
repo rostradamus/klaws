@@ -11,6 +11,28 @@ type analyzer struct {
 	scopes *scopeStack
 	opts   Options
 	traces []Trace
+	// sources memoizes MatchSource per identifier text. A file repeats a
+	// small set of identifiers many times, and nested sink calls re-examine
+	// the same ones once per enclosing call.
+	sources map[string]sourceMatch
+}
+
+type sourceMatch struct {
+	rule SourceRule
+	ok   bool
+}
+
+// matchSource is MatchSource with per-analysis memoization.
+func (a *analyzer) matchSource(name string) (SourceRule, bool) {
+	if m, hit := a.sources[name]; hit {
+		return m.rule, m.ok
+	}
+	rule, ok := MatchSource(name)
+	if a.sources == nil {
+		a.sources = make(map[string]sourceMatch)
+	}
+	a.sources[name] = sourceMatch{rule: rule, ok: ok}
+	return rule, ok
 }
 
 // lineText returns the trimmed source text of a 1-indexed line.
@@ -67,7 +89,7 @@ func (a *analyzer) params(seg []Token) {
 		if prev.Kind != TokenIdent || cur.Kind != TokenIdent {
 			continue
 		}
-		rule, ok := MatchSource(cur.Text)
+		rule, ok := a.matchSource(cur.Text)
 		if !ok {
 			continue
 		}
@@ -90,7 +112,8 @@ func (a *analyzer) statement(seg []Token) {
 		return
 	}
 	if eq := topLevelAssign(seg); eq > 0 {
-		a.assign(lhsName(seg[:eq]), seg[eq+1:])
+		name, element := lhsTarget(seg[:eq])
+		a.assign(name, element, seg[eq+1:])
 	}
 	a.checkSink(seg)
 }
@@ -103,7 +126,12 @@ func (a *analyzer) statement(seg []Token) {
 // elsewhere still taints lhs. Each RHS identifier is considered once (its first,
 // unsanitized occurrence): a symbol already tainted in scope propagates its
 // carried taints; otherwise a bare source identifier seeds a new one.
-func (a *analyzer) assign(lhs string, rhs []Token) {
+//
+// When element is true the target is one element of lhs (`arr[i] = …`), not
+// lhs itself. Writing one element adds to what the container may hold and
+// overwrites nothing else in it, so new taints are appended to the existing
+// binding and a clean value clears nothing.
+func (a *analyzer) assign(lhs string, element bool, rhs []Token) {
 	if lhs == "" || len(rhs) == 0 {
 		return
 	}
@@ -112,6 +140,7 @@ func (a *analyzer) assign(lhs string, rhs []Token) {
 
 	var collected []taint
 	handled := make(map[string]bool)
+	note := propagateNote(rhs)
 	for i, tok := range rhs {
 		if tok.Kind != TokenIdent || sanitized[i] || handled[tok.Text] {
 			continue
@@ -124,7 +153,7 @@ func (a *analyzer) assign(lhs string, rhs []Token) {
 					Line:       tok.Line,
 					Expression: a.lineText(tok.Line),
 					Kind:       KindPropagate,
-					Note:       propagateNote(rhs),
+					Note:       note,
 				})
 				if len(hops) > a.opts.MaxHops {
 					continue // this chain is too long; drop it, keep the rest
@@ -134,7 +163,7 @@ func (a *analyzer) assign(lhs string, rhs []Token) {
 			continue
 		}
 
-		if rule, ok := MatchSource(tok.Text); ok {
+		if rule, ok := a.matchSource(tok.Text); ok {
 			handled[tok.Text] = true
 			collected = append(collected, taint{Source: rule, Hops: []Hop{{
 				Line:       tok.Line,
@@ -147,11 +176,64 @@ func (a *analyzer) assign(lhs string, rhs []Token) {
 
 	// No unsanitized tainted symbol and no unsanitized source identifier
 	// survived on the RHS, so any prior taint on lhs is gone.
+	if element {
+		if len(collected) == 0 {
+			return
+		}
+		existing, _ := a.scopes.get(lhs)
+		a.scopes.set(lhs, mergeTaints(existing, collected))
+		return
+	}
 	if len(collected) == 0 {
 		a.scopes.clear(lhs)
 		return
 	}
 	a.scopes.set(lhs, collected)
+}
+
+// maxTaintsPerSymbol bounds how many distinct taints one symbol accumulates
+// through element writes. Reaching it takes that many separate personal-data
+// reads, on different lines, written into a single container.
+const maxTaintsPerSymbol = 256
+
+// mergeTaints returns existing followed by the taints in added that bring a
+// new origin, where an origin is a source category seeded on a given line. For
+// an origin already present the route with fewer hops is kept, in its original
+// position. Routes to the same origin differ only in the path taken; a sink
+// reports one trace per origin either way (see shortestPerEndpoints), so
+// holding every route would only grow the binding — and an element write that
+// reads its own container back (`arr[j] = arr[i]`) would double it each time.
+// Neither argument is modified.
+func mergeTaints(existing, added []taint) []taint {
+	merged := make([]taint, 0, len(existing)+len(added))
+	index := make(map[string]int, len(existing)+len(added))
+	for _, group := range [][]taint{existing, added} {
+		for _, t := range group {
+			key := originKey(t)
+			if i, ok := index[key]; ok {
+				if len(t.Hops) < len(merged[i].Hops) {
+					merged[i] = t
+				}
+				continue
+			}
+			if len(merged) == maxTaintsPerSymbol {
+				continue
+			}
+			index[key] = len(merged)
+			merged = append(merged, t)
+		}
+	}
+	return merged
+}
+
+// originKey identifies where a taint came from: its source category and the
+// line it was seeded on.
+func originKey(t taint) string {
+	line := 0
+	if len(t.Hops) > 0 {
+		line = t.Hops[0].Line
+	}
+	return t.Source.ID + "\x00" + strconv.Itoa(line)
 }
 
 // checkSink emits a trace for every distinct tainted source that reaches a
@@ -175,6 +257,9 @@ func (a *analyzer) assign(lhs string, rhs []Token) {
 // must never be the higher-risk one.
 func (a *analyzer) checkSink(seg []Token) {
 	seen := make(map[string]bool)
+	// enclosing holds the argEnd of each inspected sink call that is still
+	// open at the current position, outermost first.
+	var enclosing []int
 	for _, call := range findCalls(seg) {
 		rule, ok := MatchSink(call.text)
 		if !ok {
@@ -184,6 +269,23 @@ func (a *analyzer) checkSink(seg []Token) {
 			continue
 		}
 
+		// findCalls yields calls in order of their '(', so every call that
+		// ended before this one starts is no longer enclosing it.
+		for len(enclosing) > 0 && enclosing[len(enclosing)-1] <= call.argStart {
+			enclosing = enclosing[:len(enclosing)-1]
+		}
+		// A sink call's arguments are scanned in full, so a token is scanned
+		// once per sink call enclosing it. Bounding that nesting depth keeps
+		// the work linear in the statement's length. Sink calls side by side
+		// are never skipped, whatever their number. A sink skipped here sits
+		// inside maxSinkNesting other sink calls; its arguments are still seen
+		// by those, so the only thing lost is a report for a sink kind that
+		// none of them has, or for a value one of them sees as sanitized.
+		if len(enclosing) >= maxSinkNesting {
+			continue
+		}
+		enclosing = append(enclosing, call.argEnd)
+
 		args := seg[call.argStart:call.argEnd]
 		sanitized := sanitizedIndices(args)
 
@@ -191,6 +293,11 @@ func (a *analyzer) checkSink(seg []Token) {
 		a.emitFromDirectSource(args, sanitized, rule, seen)
 	}
 }
+
+// maxSinkNesting bounds how deeply sink calls may be nested inside one another
+// before checkSink stops inspecting the inner ones. Hand-written code nests
+// them once or twice.
+const maxSinkNesting = 64
 
 // seenKey composes the statement-scoped dedup key for an identifier reaching
 // a sink of the given kind. See checkSink for why Kind is part of the key.
@@ -293,42 +400,70 @@ func traceKey(t Trace) string {
 // sanitizing is invoked ON the tainted value rather than wrapped around it.
 func sanitizedIndices(args []Token) []bool {
 	marks := make([]bool, len(args))
-	for _, call := range findCalls(args) {
-		if !IsSanitizer(call.text) {
-			continue
+
+	var sanitizers []call
+	for _, c := range findCalls(args) {
+		if IsSanitizer(c.text) {
+			sanitizers = append(sanitizers, c)
 		}
-		end := call.argEnd
+	}
+	if len(sanitizers) == 0 {
+		return marks
+	}
+
+	// Spans overlap heavily in a fluent chain (`s.mask().mask()…` — every
+	// call's receiver chain reaches back to `s`), so marking each span token
+	// by token is quadratic. Record span boundaries and sweep once instead.
+	opens := matchingOpens(args)
+	chainStarts := make(map[int]int, len(sanitizers))
+	delta := make([]int, len(args)+1)
+	for _, c := range sanitizers {
+		end := c.argEnd
 		if end > len(args) {
 			end = len(args)
 		}
 
-		// The receiver chain (if any) starts at or before call.argStart-1,
-		// the index of the sanitizer's own '('. Marking from there through
-		// end covers both the WRAP span and the RECEIVER span in one pass.
-		start := call.argStart
-		if parenIdx := call.argStart - 1; parenIdx >= 0 && parenIdx < len(args) {
-			if s := receiverChainStart(args, parenIdx); s >= 0 && s < start {
+		// The receiver chain (if any) starts at or before c.argStart-1, the
+		// index of the sanitizer's own '('. Marking from there through end
+		// covers both the WRAP span and the RECEIVER span in one pass.
+		start := c.argStart
+		if parenIdx := c.argStart - 1; parenIdx >= 0 && parenIdx < len(args) {
+			if s := receiverChainStart(args, parenIdx, opens, chainStarts); s >= 0 && s < start {
 				start = s
 			}
 		}
 		if start < 0 {
 			start = 0
 		}
-		for i := start; i < end; i++ {
-			marks[i] = true
+		if start < end {
+			delta[start]++
+			delta[end]--
 		}
+	}
+	depth := 0
+	for i := range marks {
+		depth += delta[i]
+		marks[i] = depth > 0
 	}
 	return marks
 }
 
-// receiverChainStart walks backward from just before a sanitizer call's own
-// '(' (at args[parenIdx]) over the dotted receiver chain that precedes it —
-// e.g. the `user.getSsn()` in `user.getSsn().mask()`. It stops at a '+', a
-// ',', an unmatched '(', or the start of args, and returns the index at
-// which the receiver chain begins. It returns parenIdx (an empty span) if
-// there is no receiver chain to include.
-func receiverChainStart(args []Token, parenIdx int) int {
+// receiverChainStart walks backward from just before a call's own '(' (at
+// args[parenIdx]) over the dotted receiver chain that precedes it — e.g. the
+// `user.getSsn()` in `user.getSsn().mask()`. It stops at a '+', a ',', an
+// unmatched '(', or the start of args, and returns the index at which the
+// receiver chain begins. It returns parenIdx (an empty span) if there is no
+// receiver chain to include.
+//
+// opens maps each ')' to its '(' (see matchingOpens). When the walk crosses an
+// earlier call `…)`, the rest of the walk is exactly that call's own receiver
+// chain, so results are recorded in memo per '(' index and reused: a chain of
+// n calls is walked once in total rather than once per call.
+func receiverChainStart(args []Token, parenIdx int, opens []int, memo map[int]int) int {
+	// visited collects the '(' indices whose chain start is the result.
+	visited := []int{parenIdx}
 	i := parenIdx - 1
+	result := -1
 	for i >= 0 {
 		tok := args[i]
 		if tok.Kind == TokenIdent || (tok.Kind == TokenPunct && tok.Text == ".") {
@@ -336,16 +471,27 @@ func receiverChainStart(args []Token, parenIdx int) int {
 			continue
 		}
 		if tok.Kind == TokenPunct && tok.Text == ")" {
-			open := matchingParenBackward(args, i)
+			open := opens[i]
 			if open < 0 {
 				break // malformed/unbalanced: stop without jumping
 			}
+			if known, ok := memo[open]; ok {
+				result = known
+				break
+			}
+			visited = append(visited, open)
 			i = open - 1
 			continue
 		}
 		break // '+', ',', an unmatched '(', or anything else ends the chain
 	}
-	return i + 1
+	if result < 0 {
+		result = i + 1
+	}
+	for _, p := range visited {
+		memo[p] = result
+	}
+	return result
 }
 
 // emitFromTaintedArg reports every tainted symbol passed to a sink — one trace
@@ -399,7 +545,7 @@ func (a *analyzer) emitFromDirectSource(args []Token, sanitized []bool, rule Sin
 		if seen[key] {
 			continue
 		}
-		src, ok := MatchSource(tok.Text)
+		src, ok := a.matchSource(tok.Text)
 		if !ok {
 			continue
 		}
@@ -446,6 +592,7 @@ type call struct {
 // to `other` must not suppress the unsanitized use of `s`.
 func findCalls(seg []Token) []call {
 	var calls []call
+	closes := matchingParens(seg)
 	for i := 0; i < len(seg); i++ {
 		if seg[i].Kind != TokenPunct || seg[i].Text != "(" {
 			continue
@@ -459,7 +606,7 @@ func findCalls(seg []Token) []call {
 		if j+1 >= end {
 			continue
 		}
-		close := matchingParen(seg, i)
+		close := closes[i]
 		if close < 0 {
 			close = len(seg) // unbalanced parens: fall back to end of segment
 		}
@@ -474,48 +621,46 @@ func findCalls(seg []Token) []call {
 	return calls
 }
 
-// matchingParen returns the index of the ')' that closes the '(' at seg[open],
-// or -1 if the parens never balance (malformed/truncated input).
-func matchingParen(seg []Token, open int) int {
-	depth := 0
-	for i := open; i < len(seg); i++ {
-		if seg[i].Kind != TokenPunct {
+// matchingParens returns, for each '(' in seg, the index of the ')' that
+// closes it, or -1 if it is never closed (malformed/truncated input). Entries
+// for every other token are -1. One pass with a stack keeps this linear in
+// len(seg); matching each '(' by scanning forward separately was quadratic on
+// deeply nested calls.
+func matchingParens(seg []Token) []int {
+	closes := make([]int, len(seg))
+	var open []int
+	for i, tok := range seg {
+		closes[i] = -1
+		if tok.Kind != TokenPunct {
 			continue
 		}
-		switch seg[i].Text {
+		switch tok.Text {
 		case "(":
-			depth++
+			open = append(open, i)
 		case ")":
-			depth--
-			if depth == 0 {
-				return i
+			if n := len(open); n > 0 {
+				closes[open[n-1]] = i
+				open = open[:n-1]
 			}
 		}
 	}
-	return -1
+	return closes
 }
 
-// matchingParenBackward returns the index of the '(' that opens the ')' at
-// seg[close], scanning leftward, or -1 if the parens never balance
-// (malformed/truncated input). It mirrors matchingParen but walks backward,
-// for chasing a receiver chain like `foo(bar).mask()` right-to-left.
-func matchingParenBackward(seg []Token, close int) int {
-	depth := 0
-	for i := close; i >= 0; i-- {
-		if seg[i].Kind != TokenPunct {
-			continue
-		}
-		switch seg[i].Text {
-		case ")":
-			depth++
-		case "(":
-			depth--
-			if depth == 0 {
-				return i
-			}
+// matchingOpens is the inverse of matchingParens: for each ')' in seg it gives
+// the index of the '(' it closes, or -1 if there is none. Entries for every
+// other token are -1.
+func matchingOpens(seg []Token) []int {
+	opens := make([]int, len(seg))
+	for i := range opens {
+		opens[i] = -1
+	}
+	for open, close := range matchingParens(seg) {
+		if close >= 0 {
+			opens[close] = open
 		}
 	}
-	return -1
+	return opens
 }
 
 // topLevelAssign returns the index of the statement's '=' when it is a plain
@@ -550,15 +695,59 @@ func topLevelAssign(seg []Token) int {
 	return -1
 }
 
-// lhsName returns the assigned symbol: the last identifier before '='. This
-// handles both `String s` (declaration) and `s` (reassignment).
-func lhsName(lhs []Token) string {
-	for i := len(lhs) - 1; i >= 0; i-- {
+// lhsTarget returns the symbol an assignment writes to: the last identifier
+// before '=', skipping any trailing index expressions. This handles `String s`
+// (declaration), `s` (reassignment) and `this.s`. For an indexed target such
+// as `arr[i]` or `grid[r][c]` it returns the container (`arr`, `grid`) with
+// element set — the identifiers inside the brackets select which element is
+// written and are not themselves assigned. An indexed call result
+// (`m.get(k)[0]`) yields no symbol.
+func lhsTarget(lhs []Token) (name string, element bool) {
+	i := len(lhs) - 1
+	for i >= 0 && lhs[i].Kind == TokenPunct && lhs[i].Text == "]" {
+		open := matchingBracketBackward(lhs, i)
+		if open < 0 {
+			break // unbalanced: fall through to the plain scan
+		}
+		// `int[] arr` has an empty pair that is part of the type, not an
+		// index; only a non-empty pair makes this an element write.
+		if open < i-1 {
+			element = true
+		}
+		i = open - 1
+	}
+	// `m.get(k)[0] = …` indexes a call result. There is no symbol to bind,
+	// and scanning further back would land on the call's argument.
+	if element && i >= 0 && lhs[i].Kind == TokenPunct && lhs[i].Text == ")" {
+		return "", false
+	}
+	for ; i >= 0; i-- {
 		if lhs[i].Kind == TokenIdent {
-			return lhs[i].Text
+			return lhs[i].Text, element
 		}
 	}
-	return ""
+	return "", false
+}
+
+// matchingBracketBackward returns the index of the '[' that opens the ']' at
+// seg[close], or -1 if the brackets never balance.
+func matchingBracketBackward(seg []Token, close int) int {
+	depth := 0
+	for i := close; i >= 0; i-- {
+		if seg[i].Kind != TokenPunct {
+			continue
+		}
+		switch seg[i].Text {
+		case "]":
+			depth++
+		case "[":
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 func indexPunct(seg []Token, text string) int {

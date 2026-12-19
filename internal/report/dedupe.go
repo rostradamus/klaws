@@ -3,50 +3,70 @@ package report
 import "fmt"
 
 // FlowDetectorID is the data-flow detector. Its findings supersede a regex
-// finding at the same location, because a trace carries strictly more
-// information than a single-line pattern match.
+// finding at the same location when they rate that location at least as high,
+// because a trace then says everything the single-line match did and more.
 const FlowDetectorID = "PIPA-FLOW-001"
 
 // Dedupe drops regex findings that a flow finding already covers at the same
 // file and line. The regex detectors are kept as a safety net for code the
 // lexer cannot follow; this only prevents double-reporting the same risk.
-// A surviving flow finding absorbs the RelatedLaws of every non-flow finding
-// it supersedes at that location, so a legal citation only the regex
-// detector knew about is never silently lost. Order of the surviving
+//
+// A flow finding covers a regex finding only if its risk level is at least as
+// high. A regex finding rated higher than every flow finding on its line is
+// kept, so adding the flow detector never lowers the highest risk reported at
+// a location (and never flips a --fail-on gate from failing to passing).
+//
+// A flow finding absorbs the RelatedLaws of each regex finding it covers, so a
+// legal citation only the regex detector knew about is not lost. Laws go only
+// to covering flow findings: a lower-rated flow finding on the same line is a
+// different, lesser risk and does not inherit them. Order of the surviving
 // findings is preserved.
 func Dedupe(findings []Finding) []Finding {
 	if len(findings) == 0 {
 		return nil
 	}
 
-	// First pass: for every location, note whether a flow finding is present
-	// and accumulate the ordered, deduplicated union of RelatedLaws from all
-	// non-flow findings at that location (the laws that would otherwise be
-	// dropped).
-	flowLines := make(map[string]bool)
-	supersededLaws := make(map[string][]string)
+	// First pass: the highest flow risk at each location decides which regex
+	// findings there are covered.
+	flowRank := make(map[string]int)
 	for _, f := range findings {
-		key := locationKey(f)
-		if f.DetectorID == FlowDetectorID {
-			flowLines[key] = true
+		if f.DetectorID != FlowDetectorID {
 			continue
 		}
-		supersededLaws[key] = unionLaws(supersededLaws[key], f.RelatedLaws)
+		key := locationKey(f)
+		if rank, ok := flowRank[key]; !ok || riskRank(f.RiskLevel) > rank {
+			flowRank[key] = riskRank(f.RiskLevel)
+		}
+	}
+
+	// Second pass: collect the covered regex findings per location, in order,
+	// so their laws can be handed to the flow findings that cover them.
+	covered := make(map[string][]Finding)
+	for _, f := range findings {
+		if f.DetectorID == FlowDetectorID {
+			continue
+		}
+		key := locationKey(f)
+		if rank, ok := flowRank[key]; ok && riskRank(f.RiskLevel) <= rank {
+			covered[key] = append(covered[key], f)
+		}
 	}
 
 	out := make([]Finding, 0, len(findings))
 	for _, f := range findings {
 		key := locationKey(f)
 		if f.DetectorID != FlowDetectorID {
-			if flowLines[key] {
+			if rank, ok := flowRank[key]; ok && riskRank(f.RiskLevel) <= rank {
 				continue
 			}
 			out = append(out, f)
 			continue
 		}
 
-		if extra, ok := supersededLaws[key]; ok {
-			f.RelatedLaws = unionLaws(f.RelatedLaws, extra)
+		for _, c := range covered[key] {
+			if riskRank(c.RiskLevel) <= riskRank(f.RiskLevel) {
+				f.RelatedLaws = unionLaws(f.RelatedLaws, c.RelatedLaws)
+			}
 		}
 		out = append(out, f)
 	}

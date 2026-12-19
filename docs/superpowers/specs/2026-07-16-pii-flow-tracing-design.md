@@ -247,7 +247,7 @@ In priority order — this is where the feature lives or dies.
 
 `PIPA-LOG-001` and `PIPA-FLOW-001` will both fire on `log.info(user.ssn)`.
 
-**Resolution:** keep both detectors, dedupe at the report layer. When a flow finding and a regex finding land on the same `file:line`, keep the flow finding (it strictly knows more) and drop the regex one. The regex detectors stay as a safety net for code the lexer cannot follow, without double-reporting.
+**Resolution:** keep both detectors, dedupe at the report layer. When a flow finding and a regex finding land on the same `file:line`, keep the flow finding and drop the regex one, provided the flow finding rates the line at least as high. A regex finding rated higher than every flow finding on its line is kept, so the highest risk reported at a location never goes down. The regex detectors stay as a safety net for code the lexer cannot follow, without double-reporting.
 
 ```go
 // internal/report/dedupe.go

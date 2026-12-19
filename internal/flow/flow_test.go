@@ -1,8 +1,10 @@
 package flow_test
 
 import (
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rostradamus/klaws/internal/flow"
 	"github.com/stretchr/testify/assert"
@@ -543,4 +545,144 @@ func TestAnalyzeSameSourceTwoSinkLinesKeepsBoth(t *testing.T) {
 	traces := flow.Analyze(src, flow.Options{})
 
 	require.Len(t, traces, 2)
+}
+
+// An array-element write binds the array, not the index expression: logging
+// the loop counter after `arr[i] = getSsn()` is not a personal-data flow.
+func TestAnalyzeArrayElementAssignmentDoesNotTaintIndex(t *testing.T) {
+	src := wrap(`    arr[i] = user.getSsn();
+    log.info("index " + i);`)
+
+	assert.Empty(t, flow.Analyze(src, flow.Options{}))
+}
+
+func TestAnalyzeArrayElementAssignmentTaintsArray(t *testing.T) {
+	src := wrap(`    arr[i] = user.getSsn();
+    log.info(arr);`)
+
+	traces := flow.Analyze(src, flow.Options{})
+
+	require.Len(t, traces, 1)
+	assert.Equal(t, "ssn", traces[0].Source.ID)
+}
+
+// Writing a clean value to one element leaves the rest of the array as it
+// was, so earlier taint on the array survives.
+func TestAnalyzeCleanArrayElementWriteKeepsArrayTaint(t *testing.T) {
+	src := wrap(`    arr[0] = user.getSsn();
+    arr[1] = "x";
+    log.info(arr);`)
+
+	require.Len(t, flow.Analyze(src, flow.Options{}), 1)
+}
+
+func TestAnalyzeArrayElementWritesAccumulateSources(t *testing.T) {
+	src := wrap(`    arr[0] = user.getSsn();
+    arr[1] = user.getEmail();
+    log.info(arr);`)
+
+	require.Len(t, flow.Analyze(src, flow.Options{}), 2)
+}
+
+// A clean element write must not clear taint held by the index variable.
+func TestAnalyzeArrayElementWriteDoesNotClearIndexVariable(t *testing.T) {
+	src := wrap(`    String k = user.getSsn();
+    map[k] = clean;
+    log.info(k);`)
+
+	require.Len(t, flow.Analyze(src, flow.Options{}), 1)
+}
+
+func nestedCalls(callee string, depth int, innermost string) string {
+	return "class A { void f() { " + strings.Repeat(callee+"(", depth) + innermost +
+		strings.Repeat(")", depth) + "; } }"
+}
+
+// analyzeWithin fails the test instead of hanging when Analyze is too slow.
+func analyzeWithin(t *testing.T, src string, limit time.Duration) []flow.Trace {
+	t.Helper()
+	done := make(chan []flow.Trace, 1)
+	go func() { done <- flow.Analyze(src, flow.Options{}) }()
+	select {
+	case traces := <-done:
+		return traces
+	case <-time.After(limit):
+		t.Fatalf("Analyze did not finish within %s", limit)
+		return nil
+	}
+}
+
+// A few kilobytes of deeply nested sink calls used to take minutes.
+func TestAnalyzeDeeplyNestedSinkCallsStaysFast(t *testing.T) {
+	traces := analyzeWithin(t, nestedCalls("log.info", 5000, "x"), 5*time.Second)
+	assert.Empty(t, traces)
+}
+
+func TestAnalyzeDeeplyNestedNonSinkCallsStaysFast(t *testing.T) {
+	analyzeWithin(t, nestedCalls("f", 30000, "x"), 5*time.Second)
+}
+
+// The bound on nested sink calls must not hide a source at the bottom.
+func TestAnalyzeDeeplyNestedSinkCallsStillReportsSource(t *testing.T) {
+	traces := analyzeWithin(t, nestedCalls("log.info", 5000, "user.getSsn()"), 5*time.Second)
+
+	require.Len(t, traces, 1)
+	assert.Equal(t, "ssn", traces[0].Source.ID)
+}
+
+// An indexed call result (`m.get(k)[0] = …`) names no assignable symbol: the
+// identifiers inside the call are arguments, not targets.
+func TestAnalyzeIndexedCallResultBindsNothing(t *testing.T) {
+	src := wrap(`    m.get(k)[0] = user.getSsn();
+    log.info(k);`)
+
+	assert.Empty(t, flow.Analyze(src, flow.Options{}))
+}
+
+// An element write keeps what the container already held, so a write that
+// reads the same container back must not multiply its taints.
+func TestAnalyzeSelfReferentialElementWritesStayFast(t *testing.T) {
+	body := "    arr[0] = user.getSsn();\n" +
+		strings.Repeat("    arr[1] = arr[0];\n", 60) +
+		"    log.info(arr);"
+
+	traces := analyzeWithin(t, wrap(body), 5*time.Second)
+
+	require.Len(t, traces, 1)
+}
+
+func TestAnalyzeMutuallyReferentialElementWritesStayFast(t *testing.T) {
+	body := "    a[0] = user.getSsn();\n" +
+		strings.Repeat("    b[0] = a[0];\n    a[0] = b[0];\n", 40) +
+		"    log.info(a);"
+
+	traces := analyzeWithin(t, wrap(body), 5*time.Second)
+
+	require.Len(t, traces, 1)
+}
+
+// Sink calls that sit side by side in one statement are each reported, however
+// many there are; only nesting depth is bounded.
+func TestAnalyzeManySiblingSinkCallsAreAllReported(t *testing.T) {
+	var decls, calls []string
+	for i := 1; i <= 70; i++ {
+		v := "v" + strconv.Itoa(i)
+		decls = append(decls, "    String "+v+" = user.getSsn();")
+		calls = append(calls, "log.info("+v+")")
+	}
+	body := strings.Join(decls, "\n") + "\n    g(" + strings.Join(calls, ", ") +
+		", restTemplate.postForObject(url, v1), repository.save(v1));"
+
+	traces := flow.Analyze(wrap(body), flow.Options{})
+
+	require.Len(t, traces, 72, "70 log sinks plus one transmit and one persist")
+}
+
+// A long fluent sanitizer chain inside nested sink calls used to be quadratic
+// in the chain length for every enclosing sink.
+func TestAnalyzeLongSanitizerChainStaysFast(t *testing.T) {
+	src := "class A { void f() { " + strings.Repeat("log.info(", 64) + "ssn" +
+		strings.Repeat(".mask()", 20000) + strings.Repeat(")", 64) + "; } }"
+
+	assert.Empty(t, analyzeWithin(t, src, 5*time.Second))
 }

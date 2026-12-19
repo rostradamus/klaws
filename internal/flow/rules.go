@@ -123,8 +123,12 @@ func matchesWordRun(words []string, want string) bool {
 	return false
 }
 
+// patternSeparators is built once: MatchSource normalizes every pattern on
+// every call, and constructing a Replacer each time dominated analysis time.
+var patternSeparators = strings.NewReplacer("_", "", "-", "")
+
 func normalizePattern(p string) string {
-	return strings.ToLower(strings.NewReplacer("_", "", "-", "").Replace(p))
+	return strings.ToLower(patternSeparators.Replace(p))
 }
 
 // MatchSink reports whether a dotted call expression is a dangerous destination.
