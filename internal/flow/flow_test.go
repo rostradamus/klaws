@@ -707,3 +707,57 @@ func TestAnalyzeParenthesisedIndexedCallResultBindsNothing(t *testing.T) {
 		assert.Empty(t, flow.Analyze(src, flow.Options{}), "target %q", target)
 	}
 }
+
+// Index expressions inside grouping parentheses are skipped the same way as
+// those outside: `(a[i])[1] = …` writes into a, and i is only an index.
+func TestAnalyzeIndexInsideParenthesisedTargetDoesNotTaintIndex(t *testing.T) {
+	for _, target := range []string{"(a[i])[1]", "((Foo) a[i])[j]", "(a[i][j])[k]", "((a)[i])[j]"} {
+		body := "    " + target + " = user.getSsn();\n"
+
+		assert.Empty(t, flow.Analyze(wrap(body+"    log.info(i, j, k);"), flow.Options{}), "indexes of %q", target)
+		assert.Len(t, flow.Analyze(wrap(body+"    log.info(a);"), flow.Options{}), 1, "container of %q", target)
+	}
+}
+
+// The lexer has no keyword token, so `else (a)[0] = …` puts an identifier-kind
+// token before the grouping parenthesis. A keyword there does not make it a
+// call.
+func TestAnalyzeKeywordBeforeParenthesisedTargetIsNotACall(t *testing.T) {
+	for _, stmt := range []string{
+		"if (c) { } else (a)[0] = user.getSsn();",
+		"if (c) { } else ((String[]) a)[0] = user.getSsn();",
+		"do (a)[0] = user.getSsn(); while (c);",
+	} {
+		src := wrap("    " + stmt + "\n    log.info(a);")
+
+		assert.Len(t, flow.Analyze(src, flow.Options{}), 1, "statement %q", stmt)
+	}
+}
+
+// A parenthesised target with the index inside and none after it is still an
+// element write to the container.
+func TestAnalyzeFullyParenthesisedElementTargetBindsContainer(t *testing.T) {
+	for _, target := range []string{"(a[k])", "((a[k]))", "(a[i][k])"} {
+		body := "    " + target + " = user.getSsn();\n"
+
+		assert.Empty(t, flow.Analyze(wrap(body+"    log.info(k);"), flow.Options{}), "index of %q", target)
+		assert.Len(t, flow.Analyze(wrap(body+"    log.info(a);"), flow.Options{}), 1, "container of %q", target)
+	}
+}
+
+// A clean write through a parenthesised element target must not clear taint
+// held by the index variable.
+func TestAnalyzeFullyParenthesisedElementWriteDoesNotClearIndexVariable(t *testing.T) {
+	src := wrap(`    String k = user.getSsn();
+    (a[k]) = "x";
+    log.info(k);`)
+
+	require.Len(t, flow.Analyze(src, flow.Options{}), 1)
+}
+
+func TestAnalyzeParenthesisedPlainTargetStillBinds(t *testing.T) {
+	src := wrap(`    (s) = user.getSsn();
+    log.info(s);`)
+
+	require.Len(t, flow.Analyze(src, flow.Options{}), 1)
+}

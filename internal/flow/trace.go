@@ -705,38 +705,41 @@ func topLevelAssign(seg []Token) int {
 // (`m.get(k)[0]`) yields no symbol.
 func lhsTarget(lhs []Token) (name string, element bool) {
 	i := len(lhs) - 1
-	for i >= 0 && lhs[i].Kind == TokenPunct && lhs[i].Text == "]" {
-		open := matchingBracketBackward(lhs, i)
-		if open < 0 {
-			break // unbalanced: fall through to the plain scan
-		}
-		// `int[] arr` has an empty pair that is part of the type, not an
-		// index; only a non-empty pair makes this an element write.
-		if open < i-1 {
-			element = true
-		}
-		i = open - 1
-	}
-	// The index may follow a ')'. If that closes a call — `m.get(k)[0] = …` —
-	// the target is a call result: there is no symbol to bind, and scanning
-	// further back would land on the call's argument. Otherwise the
-	// parentheses only group or cast — `((String[]) o)[0] = …` — and the
-	// container is the last identifier inside them, so step inside and look
-	// again.
-	if element {
-		var opens []int
-		for i >= 0 && lhs[i].Kind == TokenPunct && lhs[i].Text == ")" {
+	var opens []int
+walk:
+	for i >= 0 && lhs[i].Kind == TokenPunct {
+		switch lhs[i].Text {
+		case "]":
+			open := matchingBracketBackward(lhs, i)
+			if open < 0 {
+				break walk // unbalanced: fall through to the plain scan
+			}
+			// `int[] arr` has an empty pair that is part of the type, not an
+			// index; only a non-empty pair makes this an element write.
+			if open < i-1 {
+				element = true
+			}
+			i = open - 1
+		case ")":
+			// If the ')' closes a call — `m.get(k)[0] = …` — the target is a
+			// call result: there is no symbol to bind, and scanning further
+			// back would land on the call's argument. Otherwise the
+			// parentheses only group or cast — `((String[]) o)[0] = …`,
+			// `(a[i])[j] = …`, `(a[i]) = …` — so step inside and keep
+			// skipping indexes there.
 			if opens == nil {
 				opens = matchingOpens(lhs)
 			}
 			open := opens[i]
 			if open < 0 {
-				break // unbalanced: fall through to the plain scan
+				break walk // unbalanced: fall through to the plain scan
 			}
-			if open > 0 && lhs[open-1].Kind == TokenIdent {
+			if open > 0 && isCallee(lhs[open-1]) {
 				return "", false
 			}
 			i--
+		default:
+			break walk
 		}
 	}
 	for ; i >= 0; i-- {
@@ -745,6 +748,21 @@ func lhsTarget(lhs []Token) (name string, element bool) {
 		}
 	}
 	return "", false
+}
+
+// isCallee reports whether tok, sitting directly before a '(', makes that
+// parenthesis a call. The lexer has no keyword token, so the statement
+// keywords that may precede a parenthesised expression are excluded by name:
+// in `else (a)[0] = …` the parentheses group, they do not call `else`.
+func isCallee(tok Token) bool {
+	if tok.Kind != TokenIdent {
+		return false
+	}
+	switch tok.Text {
+	case "else", "do", "return", "yield", "throw", "assert":
+		return false
+	}
+	return true
 }
 
 // matchingBracketBackward returns the index of the '[' that opens the ']' at
