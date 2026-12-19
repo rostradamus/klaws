@@ -515,3 +515,32 @@ func TestAnalyzeSameCategoryDistinctProvenanceKeepsBoth(t *testing.T) {
 		assert.Equal(t, "ssn", tr.Source.ID)
 	}
 }
+
+// TestAnalyzeSameSourceAndSinkViaTwoPathsKeepsShortest covers a value that
+// reaches one sink call both directly and through a derived variable. Both
+// paths start at the same source line and end at the same sink line, so they
+// describe one risk; only the shortest path is reported.
+func TestAnalyzeSameSourceAndSinkViaTwoPathsKeepsShortest(t *testing.T) {
+	src := wrap(`    String s = user.getSsn();
+    String msg = "id=" + s;
+    log.info(s, msg);`)
+
+	traces := flow.Analyze(src, flow.Options{})
+
+	require.Len(t, traces, 1, "one source line reaching one sink line is one finding")
+	assert.Len(t, traces[0].Hops, 2, "the direct path is shorter than the path via msg")
+	assert.Equal(t, 3, traces[0].Hops[0].Line)
+	assert.Equal(t, 5, traces[0].Hops[1].Line)
+}
+
+// TestAnalyzeSameSourceTwoSinkLinesKeepsBoth is the counterpart guard: the
+// same source reaching two different sink lines is two findings.
+func TestAnalyzeSameSourceTwoSinkLinesKeepsBoth(t *testing.T) {
+	src := wrap(`    String s = user.getSsn();
+    log.info(s);
+    log.warn(s);`)
+
+	traces := flow.Analyze(src, flow.Options{})
+
+	require.Len(t, traces, 2)
+}

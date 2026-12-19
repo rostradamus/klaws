@@ -57,8 +57,10 @@ var DefaultSources = []SourceRule{
 		Patterns: []string{"email", "이메일"}},
 	{ID: "address", Label: "주소", Sens: SensGeneral,
 		Patterns: []string{"address", "주소"}},
+	// "userName" is deliberately absent: in practice it names a login ID or an
+	// opaque subject identifier, not a person's real name.
 	{ID: "name", Label: "성명", Sens: SensGeneral,
-		Patterns: []string{"userName", "realName", "이름", "성명",
+		Patterns: []string{"realName", "이름", "성명",
 			"firstName", "lastName", "fullName", "customerName", "middleName", "memberName"}},
 }
 

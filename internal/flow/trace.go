@@ -220,7 +220,45 @@ func dedupeTraces(traces []Trace) []Trace {
 		seen[key] = true
 		out = append(out, t)
 	}
+	return shortestPerEndpoints(out)
+}
+
+// shortestPerEndpoints collapses traces that share a source category, source
+// line, sink kind and sink line, keeping the one with the fewest hops (the
+// first seen on a tie) at the position of the first. A value that reaches one
+// sink call both directly and through a derived variable — `log.info(s, msg)`
+// where msg was built from s — is one risk at one location; reporting each
+// intermediate route separately only repeats the same finding.
+func shortestPerEndpoints(traces []Trace) []Trace {
+	if len(traces) < 2 {
+		return traces
+	}
+	index := make(map[string]int, len(traces))
+	out := make([]Trace, 0, len(traces))
+	for _, t := range traces {
+		if len(t.Hops) == 0 {
+			out = append(out, t)
+			continue
+		}
+		key := endpointsKey(t)
+		i, ok := index[key]
+		if !ok {
+			index[key] = len(out)
+			out = append(out, t)
+			continue
+		}
+		if len(t.Hops) < len(out[i].Hops) {
+			out[i] = t
+		}
+	}
 	return out
+}
+
+// endpointsKey identifies where a trace starts and ends, ignoring the route.
+func endpointsKey(t Trace) string {
+	first, last := t.Hops[0], t.Hops[len(t.Hops)-1]
+	return t.Source.ID + "\x00" + strconv.Itoa(int(t.Sink.Kind)) +
+		"\x00" + strconv.Itoa(first.Line) + "\x00" + strconv.Itoa(last.Line)
 }
 
 // traceKey identifies a trace by everything the report can show for it: the

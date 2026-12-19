@@ -183,3 +183,14 @@ func TestMatchSourceKoreanAccountNumberUnchanged(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, "card", rule.ID)
 }
+
+// TestMatchSourceUsernameIsNotARealName guards against labelling an account
+// identifier as 성명. "username" in practice is a login ID or an opaque subject
+// UUID (e.g. a Cognito sub), not a person's real name, so matching it produced
+// mislabelled findings on real code.
+func TestMatchSourceUsernameIsNotARealName(t *testing.T) {
+	for _, name := range []string{"username", "userName", "user_name", "getUsername"} {
+		_, ok := flow.MatchSource(name)
+		assert.False(t, ok, "input: %q must not match the name rule", name)
+	}
+}

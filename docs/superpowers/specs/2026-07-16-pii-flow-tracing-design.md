@@ -107,7 +107,7 @@ var DefaultSources = []SourceRule{
     {ID: "phone",    Sens: SensGeneral,   Patterns: []string{"phone", "mobile", "전화번호", "휴대폰"}},
     {ID: "email",    Sens: SensGeneral,   Patterns: []string{"email", "이메일"}},
     {ID: "address",  Sens: SensGeneral,   Patterns: []string{"address", "주소"}},
-    {ID: "name",     Sens: SensGeneral,   Patterns: []string{"userName", "realName", "이름", "성명"}},
+    {ID: "name",     Sens: SensGeneral,   Patterns: []string{"realName", "이름", "성명"}},
 }
 ```
 
